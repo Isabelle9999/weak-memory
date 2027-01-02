@@ -125,7 +125,7 @@ Wm/
   Userns.lean      the user-namespace program model and theorems; Userns/Spec.lean
   Map.lean         the LKMM to RISC-V mapping and its theorems
   Cli.lean         lake exe wm: fetch, herd, verdict, agree, cat, gen, prog,
-                   lines, map, kbuild, bench, evidence, docs
+                   lines, map, kbuild, bench, mutate, evidence, docs
 tests/             Lean tests (#guard_msgs), Axioms.lean, Fingerprints.lean,
                    litmus/ (own tests and expected verdicts), mutants.toml,
                    survivors.txt, cat-counts.json
@@ -210,6 +210,7 @@ lake exe wm lines --check              # line-table quotes against vendor/
 lake exe wm map --instances            # compiled RISC-V tests against the LKMM verdicts
 lake exe wm kbuild --patched           # the patched kernel file, x86-64 and riscv64, in the build image
 lake exe wm bench exec                 # operator evaluation time against the limit in deps.toml
+lake exe wm mutate                     # every mutant applied, built, tested and put back
 lake exe wm evidence m8                # the heavy runs of a milestone into evidence/m8.json
 lake exe wm docs                       # the generated pages
 ```
