@@ -1,6 +1,6 @@
 # weak-memory
 
-**Status: in progress.** 
+**Status: in progress.**
 
 Verification of lock-free code under weak memory consistency in Lean 4, for
 Linux, C/C++, Rust, Arm, RISC-V and x86.
