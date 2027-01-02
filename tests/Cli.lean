@@ -192,3 +192,156 @@ esac
   writeFile (tmp / "broken") ""
   same "rejected" (← run) (1, "states\n" ++ fail, "t.litmus: herd7's exit code is 1\n")
   same "rejected, log" (← log) (find ++ sealed)
+
+/-- herd7's output on a test that always holds -/
+def always : String := r"Test always Allowed
+States 1
+0:r0=1;
+Ok
+Witnesses
+Positive: 1 Negative: 0
+Condition exists (0:r0=1)
+Observation always Always 1 0
+Time always 0.00
+Hash=8fb71533a21bee73cc41ff12e65504d6
+
+"
+
+/-- herd7's output on `userns-plain`, with a flag -/
+def plain : String := r"Test userns-plain Allowed
+States 3
+1:r0=0; 1:r1=0;
+1:r0=1; 1:r1=0;
+1:r0=1; 1:r1=1;
+Ok
+Witnesses
+Positive: 1 Negative: 2
+Flag data-race
+Condition exists (1:r0=1 /\ 1:r1=0)
+Observation userns-plain Sometimes 1 2
+Time userns-plain 0.00
+Hash=1e679039757553b254bfcfe45dc58516
+
+"
+
+/-- herd7's output on `userns-relacq` -/
+def relacq : String := r"Test userns-relacq Allowed
+States 2
+1:r0=0; 1:r1=0;
+1:r0=1; 1:r1=1;
+No
+Witnesses
+Positive: 0 Negative: 2
+Condition exists (1:r0=1 /\ 1:r1=0)
+Observation userns-relacq Never 0 2
+Time userns-relacq 0.01
+Hash=3d549b55f855d0a6cd94f275a5dc88c2
+
+"
+
+/-- a verdict of model `m` and tool `t` -/
+def row (test verdict : String) (pos neg : Nat) (flags : List String := []) : Verdict :=
+  { test, model := "m", tool := "t", verdict, pos, neg, flags }
+
+#guard (verdicts "m" "t" ["d/always.litmus"] always).toOption == some [row "d/always.litmus" "Always" 1 0]
+-- flags stay with their test
+#guard (verdicts "m" "t" ["userns-plain.litmus", "userns-relacq.litmus"] (plain ++ relacq)).toOption ==
+  some [row "userns-plain.litmus" "Sometimes" 1 2 ["data-race"], row "userns-relacq.litmus" "Never" 0 2]
+-- a rejected test prints nothing
+#guard verdicts "m" "t" ["bad.litmus"] "" matches .error "bad.litmus: no verdict in its place"
+#guard verdicts "m" "t" ["always.litmus", "bad.litmus"] always matches .error "bad.litmus: no verdict in its place"
+#guard verdicts "m" "t" ["bad.litmus", "always.litmus"] always matches .error "bad.litmus: no verdict in its place"
+#guard verdicts "m" "t" ["always.litmus"] (always ++ always) matches .error "2 verdicts on 1 tests"
+-- nor does a second test of the same name and hash
+#guard verdicts "m" "t" ["a/always.litmus", "b/always.litmus"] always matches
+  .error "b/always.litmus: no verdict in its place"
+#guard (verdicts "m" "t" ["a/always.litmus", "b/always.litmus"] (always ++ always)).toOption ==
+  some [row "a/always.litmus" "Always" 1 0, row "b/always.litmus" "Always" 1 0]
+-- two files that hold each other's tests
+#guard verdicts "m" "t" ["userns-relacq.litmus", "userns-plain.litmus"] (plain ++ relacq) matches
+  .error "userns-relacq.litmus: no verdict in its place"
+-- cut short before the observation, and without the condition
+#guard verdicts "m" "t" ["userns-plain.litmus"] ((plain.splitOn "Observation")[0]! ++ relacq) matches .error _
+#guard verdicts "m" "t" ["always.litmus"] (always.replace "Condition" "") matches .error _
+
+#guard unlike [row "a" "Never" 0 2] [row "a" "Never" 0 2] == []
+#guard (unlike [row "a" "Never" 0 2] [row "a" "Sometimes" 0 2]).length == 1
+#guard (unlike [row "a" "Never" 0 2] [row "a" "Never" 1 2]).length == 1
+#guard (unlike [row "a" "Never" 0 2] [row "a" "Never" 0 3]).length == 1
+#guard (unlike [row "a" "Never" 0 2] [row "a" "Never" 0 2 ["data-race"]]).length == 1
+#guard unlike [row "a" "Never" 0 2] [row "b" "Never" 0 2] == ["a: not run", "b: not recorded"]
+
+-- the recorded verdicts, read and written back the same
+#eval do
+  let text ← readFile "tests/litmus/expected.json"
+  same "expected" (record (← IO.ofExcept (Lean.Json.parse text >>= Lean.fromJson?))) text
+
+-- herd over a corpus, with a docker that keeps its arguments and prints the file `out`
+#eval withTempDir fun tmp => do
+  let write (path text : String) : IO Unit := do
+    createDirAll ((tmp / path).parent.getD tmp)
+    writeFile (tmp / path) text
+  for f in ["tests/litmus/userns-relacq.litmus", "tests/litmus/userns-plain.litmus", "tests/litmus/notes",
+      "origin/tools/memory-model/litmus-tests/userns-relacq.litmus",
+      "origin/Documentation/litmus-tests/sub/userns-plain.litmus"] do write f ""
+  write "origin/VERSION.txt" "1.0\n"
+  let s ← origin (tmp / "origin")
+  let s := { s with paths := #["/*"], sha256 := ← sha256 (← hashes (tmp / "origin")) }
+  let names := ["herdtools7", "linux"]
+  write "deps.toml" <| "[limits]\nmemory = \"3G\"\n" ++ String.join (names.map fun name =>
+    s!"[[source]]\nname = \"{name}\"\nurl = \"{s.url}\"\ncommit = \"{s.commit}\"\nsha256 = \"{s.sha256}\"\n\
+      paths = [\"/*\"]\n")
+  for name in names do same "fetch" (← obtain (tmp / "vendor") { s with name }) []
+  write "bin/docker" "#!/bin/sh
+[ $1 = run ] || exit 0
+echo \"$*\" >> log
+cat out
+[ ! -e broken ] || { echo bad >&2; exit 2; }
+"
+  IO.setAccessRights (tmp / "bin" / "docker") ⟨⟨true, true, true⟩, {}, {}⟩
+  let cli := (← IO.currentDir) / "Wm" / "Cli.lean"
+  let run (args : List String) : IO (UInt32 × String × String) := do
+    let o ← IO.Process.output { cmd := (← IO.appPath).toString, cwd := tmp,
+                                env := #[("PATH", s!"{tmp / "bin"}:{(← IO.getEnv "PATH").getD ""}")],
+                                args := #["--run", cli.toString, "herd", "--corpus"] ++ args }
+    return (o.exitCode, o.stdout, o.stderr)
+  let pin := s.commit.take 8
+  let row (test verdict : String) (pos neg : Nat) (flags : List String) : Verdict :=
+    { test, model := s!"lkmm@{pin}", tool := s!"herd7 1.0@{pin}", verdict, pos, neg, flags }
+  let fail := "herd: fail\n"
+  let pass := "herd: pass, 2 tests\n"
+  write "out" (plain ++ relacq)
+  -- one container for all the tests of each corpus
+  let model ← realPath (tmp / "vendor" / "linux" / "tools" / "memory-model")
+  for (name, dirs, a, b) in [
+      ("own", ["tests/litmus"], "tests/litmus/userns-plain.litmus", "tests/litmus/userns-relacq.litmus"),
+      ("kernel", ["vendor/linux/tools/memory-model/litmus-tests", "vendor/linux/Documentation/litmus-tests"],
+        "vendor/linux/Documentation/litmus-tests/sub/userns-plain.litmus",
+        "vendor/linux/tools/memory-model/litmus-tests/userns-relacq.litmus")] do
+    same name (← run [name]) (0, pass, "")
+    same s!"{name}, record" (← readFile (tmp / "runs" / "herd" / s!"{name}.json"))
+      (record [row a "Sometimes" 1 2 ["data-race"], row b "Never" 0 2 []])
+    let mounts ← dirs.mapM fun (d : String) => return s!"-v {← realPath (tmp / d)}:/t/{d}:ro "
+    same s!"{name}, log" (← readFile (tmp / "log")) s!"run --rm --network none --memory 3G --cap-drop ALL \
+      --read-only --pids-limit 256 -v {model}:/model:ro {String.join mounts}weak-memory-herd7:{s.commit.take 12} \
+      -conf linux-kernel.cfg /t/{a} /t/{b}\n"
+    removeFile (tmp / "log")
+  -- the same verdicts, then another flag, then no record
+  let own ← readFile (tmp / "runs" / "herd" / "own.json")
+  let expect := run ["own", "--expect", "want.json"]
+  write "want.json" own
+  same "expect" (← expect) (0, pass, "")
+  write "want.json" (own.replace "data-race" "other")
+  let (code, out, err) ← expect
+  same "other flag" (code, out) (1, "herd: fail, 2 tests, differences: 1\n")
+  same "other flag, test" (err.startsWith "tests/litmus/userns-plain.litmus: ") true
+  write "want.json" "[{}]"
+  let (code, out, err) ← expect
+  same "not a record" (code, out, err.startsWith "want.json: ") (1, fail, true)
+  -- a test without a verdict, and one that herd7 rejects
+  write "out" plain
+  same "no verdict" (← run ["own"]) (1, fail, "tests/litmus/userns-relacq.litmus: no verdict in its place\n")
+  write "broken" ""
+  same "rejected" (← run ["own"]) (1, fail, "bad\nown: herd7's exit code is 2\n")
+  same "no corpus" (← run ["all"]) (1, fail, "all: no such corpus\n")
+  same "option" (← run ["own", "--check"]) (1, fail, "after the corpus herd takes only --expect <file>\n")
