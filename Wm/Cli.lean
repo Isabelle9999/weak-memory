@@ -17,15 +17,18 @@ instance : DecodeToml Source where
     return { name := ← t.decode `name, url := ← t.decode `url, commit := ← t.decode `commit,
              sha256 := ← t.decode `sha256, paths := ← t.decode `paths }
 
-/-- every source of a `deps.toml` -/
-def sources (path : FilePath) : IO (Array Source) := do
+/-- what `f` decodes from a TOML file -/
+def load {α : Type} (path : FilePath) (f : Table → EDecodeM α) : IO α := do
   let text ← IO.FS.readFile path
   match ← (loadToml (Lean.Parser.mkInputContext text path.toString)).toBaseIO with
   | .error log => throw <| .userError <| "\n".intercalate (← log.toList.mapM fun m => m.toString)
   | .ok t =>
-    match (t.decode `source : EDecodeM (Array Source)) #[] with
+    match f t #[] with
     | .ok a _ => return a
     | .error _ es => throw <| .userError s!"{path}: {"\n".intercalate (es.toList.map (·.msg))}"
+
+/-- every source of a `deps.toml` -/
+def sources (path : FilePath) : IO (Array Source) := load path (·.decode `source)
 
 /-- the SHA-256 of a text -/
 def sha256 (text : String) : IO String :=
@@ -121,13 +124,44 @@ def fetch (args : List String) : IO UInt32 := do
   IO.println s!"fetch: {if bad == 0 then "pass" else "fail"}, {all.size - bad} of {all.size} sources at their pins"
   return if bad == 0 then 0 else 1
 
+/-- runs docker: its exit code -/
+def docker (args : Array String) (out : IO.Process.Stdio := .inherit) : IO UInt32 := do
+  (← IO.Process.spawn { cmd := "docker", args, stdin := .null, stdout := out, stderr := out }).wait
+
+/-- `wm herd <file>`: herd7's own output on one litmus test, from its image, which is built if missing -/
+def herd (args : List String) : IO UInt32 := do
+  let fail {α : Type} (why : String) : IO α := throw <| .userError why
+  let [test] := args | fail "herd takes one litmus test"
+  unless (← FilePath.pathExists test) && !(← FilePath.isDir test) do fail s!"{test}: no such test"
+  unless (← (docker #["version"] .null).toBaseIO) matches .ok 0 do fail "docker is not installed or not running"
+  let all ← sources "deps.toml"
+  let source (name : String) : IO Source := do
+    let some s := all.find? (·.name == name) | fail s!"{name}: not in deps.toml"
+    let ps ← problems "vendor" s
+    unless ps.isEmpty do fail <| "\n".intercalate <| ps.map (s!"{name}: {·}")
+    return s
+  let commit := (← source "herdtools7").commit
+  discard <| source "linux"
+  let memory : String ← load "deps.toml" fun t => do (← t.decode `limits : Table).decode `memory
+  let tag := s!"weak-memory-herd7:{commit.take 12}"
+  unless (← docker #["image", "inspect", tag] .null) == 0 do
+    unless (← docker #["build", "--build-arg", s!"REV={commit}", "-f", "docker/Dockerfile", "-t", tag,
+        "vendor/herdtools7"]) == 0 do fail s!"{tag}: the build failed"
+  let path ← IO.FS.realPath test
+  let code ← docker #["run", "--rm", "--network", "none", "--memory", memory, "--cap-drop", "ALL", "--read-only",
+    "--pids-limit", "256", "-v", s!"{← IO.FS.realPath "vendor/linux/tools/memory-model"}:/model:ro",
+    "-v", s!"{path.parent.getD "/"}:/t:ro", tag, "-conf", "linux-kernel.cfg", s!"/t/{path.fileName.getD ""}"]
+  unless code == 0 do fail s!"{test}: herd7's exit code is {code}"
+  IO.println "herd: pass, 1 test"
+  return 0
+
 /-- the subcommands of `lake exe wm` -/
 def names : List String :=
   ["fetch", "herd", "verdict", "agree", "cat", "gen", "prog", "lines", "map", "kbuild", "bench",
    "mutate", "evidence", "docs"]
 
 /-- the subcommands that do something so far -/
-def commands : List (String × (List String → IO UInt32)) := [("fetch", fetch)]
+def commands : List (String × (List String → IO UInt32)) := [("fetch", fetch), ("herd", herd)]
 
 def main (args : List String) : IO UInt32 := do
   let name := args.headD "wm"

@@ -138,3 +138,57 @@ def wm (dir : FilePath) (args : List String) : IO (String × UInt32) := do
   same "fetch, changed" (← fetch) (pass, 0)
   same "repaired" (← readFile a) "a\n"
   same "option" (← wm tmp ["fetch", "--check"]) ("fetch: fail, the only option is --verify\n", 1)
+
+-- herd with a docker that keeps its arguments, each run in its own process for its PATH
+#eval withTempDir fun tmp => do
+  same "no file" (← wm tmp ["herd"]) ("herd takes one litmus test\nherd: fail\n", 1)
+  same "no test" (← wm tmp ["herd", "t.litmus"]) ("t.litmus: no such test\nherd: fail\n", 1)
+  same "a folder" (← wm tmp ["herd", "."]) (".: no such test\nherd: fail\n", 1)
+  writeFile (tmp / "t.litmus") ""
+  let cli := (← IO.currentDir) / "Wm" / "Cli.lean"
+  let run (path : String) : IO (UInt32 × String × String) := do
+    let o ← IO.Process.output { cmd := (← IO.appPath).toString, cwd := tmp, env := #[("PATH", path)],
+                                args := #["--run", cli.toString, "herd", "t.litmus"] }
+    return (o.exitCode, o.stdout, o.stderr)
+  let bin := tmp / "bin"
+  createDirAll bin
+  let fail := "herd: fail\n"
+  same "no docker" (← run bin.toString) (1, fail, "docker is not installed or not running\n")
+  writeFile (bin / "docker") "#!/bin/sh
+echo \"$*\" >> log
+case $1 in
+  image) [ -e built ] ;;
+  build) [ ! -e broken ] && touch built ;;
+  run) echo states; [ ! -e broken ] ;;
+esac
+"
+  IO.setAccessRights (bin / "docker") ⟨⟨true, true, true⟩, {}, {}⟩
+  let run := run s!"{bin}:{(← IO.getEnv "PATH").getD ""}"
+  let log : IO String := do
+    let l ← readFile (tmp / "log")
+    removeFile (tmp / "log")
+    return l
+  let s ← origin (tmp / "origin")
+  let pins : List Source := ["herdtools7", "linux"].map ({ s with name := · })
+  writeFile (tmp / "deps.toml") <| "[limits]\nmemory = \"3G\"\n" ++ String.join (pins.map fun (s : Source) =>
+    s!"[[source]]\nname = \"{s.name}\"\nurl = \"{s.url}\"\ncommit = \"{s.commit}\"\nsha256 = \"{s.sha256}\"\n\
+      paths = [\"/in/\"]\n")
+  same "no image source" (← run) (1, fail, "herdtools7: not fetched\n")
+  for s in pins do same "fetch" (← obtain (tmp / "vendor") s) []
+  let model := tmp / "vendor" / "linux" / "tools" / "memory-model"
+  createDirAll model
+  let tag := s!"weak-memory-herd7:{s.commit.take 12}"
+  let find := s!"version\nimage inspect {tag}\n"
+  let build := s!"build --build-arg REV={s.commit} -f docker/Dockerfile -t {tag} vendor/herdtools7\n"
+  let sealed := s!"run --rm --network none --memory 3G --cap-drop ALL --read-only --pids-limit 256 \
+    -v {← realPath model}:/model:ro -v {← realPath tmp}:/t:ro {tag} -conf linux-kernel.cfg /t/t.litmus\n"
+  discard log
+  writeFile (tmp / "broken") ""
+  same "broken build" (← run) (1, fail, s!"{tag}: the build failed\n")
+  same "broken build, log" (← log) (find ++ build)
+  removeFile (tmp / "broken")
+  same "first run" (← run) (0, "states\nherd: pass, 1 test\n", "")
+  same "first run, log" (← log) (find ++ build ++ sealed)
+  writeFile (tmp / "broken") ""
+  same "rejected" (← run) (1, "states\n" ++ fail, "t.litmus: herd7's exit code is 1\n")
+  same "rejected, log" (← log) (find ++ sealed)
