@@ -1,0 +1,66 @@
+# every input from outside this repository, at its pin
+# sha256 of a source: the digest of the "sha256sum" lines of its files, in byte order of their paths
+
+[lean]
+toolchain = "leanprover/lean4:v4.37.1"
+mathlib = "v4.37.1"
+commit = "58f6e1abecd1dd1ec62c854c5c1d0aa266502bcf"
+
+[limits]
+test_seconds = 60        # per litmus test, for our evaluator
+bench_seconds = 5        # every operator once on a 64-event execution
+memory = "8G"            # for herd7's container
+max_undecided = 0        # raised only with a recorded reason
+mutation_score = 95      # percent
+
+[tools]
+actionlint = "1.7.12.25"
+zizmor = "1.34.0"
+typos = "1.53.0"
+
+[image.herd7]
+file = "docker/Dockerfile"
+base = "ubuntu:24.04@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a"
+packages = ["ocaml-nox=4.14.1-1ubuntu1", "ocaml-dune=3.14.0-1", "ocaml-findlib=1.9.6-1build4", "menhir=20231231+ds-1", "libmenhir-ocaml-dev=20231231+ds-1", "libzarith-ocaml-dev=1.13-2build4"]
+
+[[source]]
+name = "linux"
+url = "https://github.com/torvalds/linux"
+commit = "c03c1a14507dfaf8b856c2608f9ac216021fc222"
+sha256 = "fa291dcf99284a7d97c1d2cc0b5c92d7591a0ee7297eff93c83a418919991ccb"
+paths = ["/tools/memory-model/", "/Documentation/litmus-tests/", "/kernel/user_namespace.c", "/include/linux/user_namespace.h", "/arch/riscv/include/asm/barrier.h", "/arch/riscv/include/asm/fence.h", "/include/asm-generic/rwonce.h", "/fs/mnt_idmapping.c", "/lib/vsprintf.c", "/fs/ext4/"]
+
+[[source]]
+name = "linux-mainline"
+url = "https://github.com/torvalds/linux"
+commit = "ec4bfec84a86f7dc056c3d44d7bf27e394e2c2d7"
+sha256 = "02088e9fcc47f315ed066d0f701b84c0ae0b758b68d093c5055faaabed94fcdc"
+paths = ["/kernel/user_namespace.c", "/include/linux/user_namespace.h", "/fs/mnt_idmapping.c", "/lib/vsprintf.c", "/fs/ext4/"]
+
+[[source]]
+name = "herdtools7"
+url = "https://github.com/herd/herdtools7"
+commit = "42ebda15f16d7b63073e80cc168fd56c6271f63e"
+sha256 = "47e2a8df2dca6a8ebf7ff708969fad29c4d479955de694c7cb2a863c98049358"
+paths = ["/defs.sh", "/version-gen.sh", "/VERSION.txt", "/dune-project", "/dune", "/herdtools7.opam", "/herdtools7-asl-pseudocode.opam", "/LICENSE.txt", "/lib/", "/asllib/", "!/asllib/tests/", "/herd/", "!/herd/tests/", "/catalogue/c11popl15/", "/catalogue/x86/", "/catalogue/x86_64/", "/catalogue/aarch64/"]
+
+[[source]]
+name = "rust"
+url = "https://github.com/rust-lang/rust"
+commit = "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25"
+sha256 = "aa8999319f56a73953296cfc5ad6ab907052fff36282396b0724504bb853abf7"
+paths = ["/library/std/src/sync/once_lock.rs", "/library/std/src/sys/sync/once/futex.rs"]
+
+[[source]]
+name = "litmus"
+url = "https://github.com/paulmckrcu/litmus"
+commit = "2f1be9ed9ae46f182ec50d0762b84451c91b41ac"
+sha256 = "dc1edbe0daab0f3bb4c4b09e27a5a4ddd7ed1a3f0179227d1534326e3829b329"
+paths = ["/*"]
+
+[[source]]
+name = "litmus-riscv"
+url = "https://github.com/litmus-tests/litmus-tests-riscv"
+commit = "08728edcd99c7e1819d2d4c6789df6d5299ccb69"
+sha256 = "b39df9945ffe6d5a8bafd2c74b6e4d11354791c2cc4e7f5482eb1f614bed5bbd"
+paths = ["/*"]
