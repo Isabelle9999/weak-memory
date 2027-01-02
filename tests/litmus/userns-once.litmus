@@ -1,0 +1,25 @@
+C userns-once
+
+(* the same, with WRITE_ONCE / READ_ONCE on the count only *)
+
+{}
+
+P0(int *ext, int *nr)
+{
+	*ext = 1;
+	smp_wmb();
+	WRITE_ONCE(*nr, 1);
+}
+
+P1(int *ext, int *nr)
+{
+	int r0;
+	int r1;
+
+	r0 = READ_ONCE(*nr);
+	smp_rmb();
+	if (r0 == 1)
+		r1 = *ext;
+}
+
+exists (1:r0=1 /\ 1:r1=0)

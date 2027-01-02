@@ -1,0 +1,24 @@
+C userns-once-uncond
+
+(* marked count, but the extent read is not guarded by the count *)
+
+{}
+
+P0(int *ext, int *nr)
+{
+	*ext = 1;
+	smp_wmb();
+	WRITE_ONCE(*nr, 1);
+}
+
+P1(int *ext, int *nr)
+{
+	int r0;
+	int r1;
+
+	r0 = READ_ONCE(*nr);
+	smp_rmb();
+	r1 = *ext;
+}
+
+exists (1:r0=1 /\ 1:r1=0)

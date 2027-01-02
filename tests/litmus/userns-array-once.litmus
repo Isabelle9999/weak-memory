@@ -1,0 +1,33 @@
+C userns-array-once
+
+(* more than 5 extents: the forward array is published through a pointer
+ * (kernel/user_namespace.c:1097-1102); count marked, pointer and array plain *)
+
+{
+	fptr=dummy;
+	dummy=0;
+}
+
+P0(int *fwd, int **fptr, int *nr)
+{
+	*fwd = 1;
+	*fptr = fwd;
+	smp_wmb();
+	WRITE_ONCE(*nr, 6);
+}
+
+P1(int **fptr, int *nr)
+{
+	int r0;
+	int *r1;
+	int r2;
+
+	r0 = READ_ONCE(*nr);
+	smp_rmb();
+	if (r0 == 6) {
+		r1 = *fptr;
+		r2 = *r1;
+	}
+}
+
+exists (1:r0=6 /\ 1:r2=0)

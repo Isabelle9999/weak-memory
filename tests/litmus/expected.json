@@ -1,0 +1,7 @@
+[
+  {"test": "tests/litmus/userns-array-once.litmus", "model": "lkmm@c03c1a14", "tool": "herd7 7.59+1@42ebda15", "verdict": "Never", "pos": 0, "neg": 2, "flags": []},
+  {"test": "tests/litmus/userns-once-uncond.litmus", "model": "lkmm@c03c1a14", "tool": "herd7 7.59+1@42ebda15", "verdict": "Never", "pos": 0, "neg": 3, "flags": ["data-race"]},
+  {"test": "tests/litmus/userns-once.litmus", "model": "lkmm@c03c1a14", "tool": "herd7 7.59+1@42ebda15", "verdict": "Never", "pos": 0, "neg": 2, "flags": []},
+  {"test": "tests/litmus/userns-plain.litmus", "model": "lkmm@c03c1a14", "tool": "herd7 7.59+1@42ebda15", "verdict": "Sometimes", "pos": 1, "neg": 2, "flags": ["data-race"]},
+  {"test": "tests/litmus/userns-relacq.litmus", "model": "lkmm@c03c1a14", "tool": "herd7 7.59+1@42ebda15", "verdict": "Never", "pos": 0, "neg": 2, "flags": []}
+]

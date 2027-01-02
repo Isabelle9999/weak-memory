@@ -1,0 +1,23 @@
+C userns-relacq
+
+(* release / acquire on the count instead of the barriers *)
+
+{}
+
+P0(int *ext, int *nr)
+{
+	*ext = 1;
+	smp_store_release(nr, 1);
+}
+
+P1(int *ext, int *nr)
+{
+	int r0;
+	int r1;
+
+	r0 = smp_load_acquire(nr);
+	if (r0 == 1)
+		r1 = *ext;
+}
+
+exists (1:r0=1 /\ 1:r1=0)

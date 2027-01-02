@@ -1,0 +1,29 @@
+C userns-plain
+
+(*
+ * map_write (kernel/user_namespace.c:1094-1102) and
+ * map_id_range_down (kernel/user_namespace.c:321-329), as written:
+ * plain stores and loads, smp_wmb / smp_rmb.
+ *)
+
+{}
+
+P0(int *ext, int *nr)
+{
+	*ext = 1;
+	smp_wmb();
+	*nr = 1;
+}
+
+P1(int *ext, int *nr)
+{
+	int r0;
+	int r1;
+
+	r0 = *nr;
+	smp_rmb();
+	if (r0 == 1)
+		r1 = *ext;
+}
+
+exists (1:r0=1 /\ 1:r1=0)
