@@ -5,10 +5,15 @@ open Lake Toml System
 
 /-- one `[[source]]` of `deps.toml` -/
 structure Source where
+  /-- its folder in `vendor/` -/
   name : String
+  /-- its git repository -/
   url : String
+  /-- the full id of its commit -/
   commit : String
+  /-- the digest of its `sha256sum` lines -/
   sha256 : String
+  /-- its sparse checkout patterns -/
   paths : Array String
 
 instance : DecodeToml Source where
@@ -130,12 +135,19 @@ def docker (args : Array String) (out : IO.Process.Stdio := .inherit) : IO UInt3
 
 /-- herd7's recorded verdict on one litmus test -/
 structure Verdict where
+  /-- the path of the test -/
   test : String
+  /-- the model and its commit -/
   model : String
+  /-- herd7's version and commit -/
   tool : String
+  /-- `Always`, `Sometimes` or `Never` -/
   verdict : String
+  /-- how many executions meet the condition -/
   pos : Nat
+  /-- how many do not -/
   neg : Nat
+  /-- the flags the model raised -/
   flags : List String
 deriving BEq, Lean.ToJson, Lean.FromJson
 
@@ -148,6 +160,12 @@ def Verdict.line (v : Verdict) : String :=
 
 /-- the text of a file of verdicts -/
 def record (vs : List Verdict) : String := "[\n  " ++ ",\n  ".intercalate (vs.map (·.line)) ++ "\n]\n"
+
+/-- the verdicts in a file -/
+def recorded (file : String) : IO (List Verdict) := do
+  match Lean.Json.parse (← IO.FS.readFile file) >>= Lean.fromJson? with
+  | .ok vs => return vs
+  | .error e => throw <| .userError s!"{file}: {e}"
 
 /-- the verdicts in herd7's output on `tests`; an error unless each has exactly one. herd7 takes the tests in
 their order and drops one of the same name and hash without a word, so a verdict counts only in its place -/
@@ -178,9 +196,9 @@ def unlike (want got : List Verdict) : List String :=
     | some g => if g == w then none else some s!"{w.test}: {g.line}, not {w.line}") ++
   got.filterMap fun g => if want.any (·.test == g.test) then none else some s!"{g.test}: not recorded"
 
-/-- docker's arguments for herd7, up to the tests, with each folder of `mounts` at its place, and the
-commits of the model and of herd7; the image is built if missing, and in any case if `fresh` -/
-def sealed (mounts : List (String × String)) (fresh : Bool := false) : IO (Array String × String × String) := do
+/-- docker's arguments for herd7, up to the tests, with each folder of `mounts` at its place; the image is
+built if this Dockerfile has none, and in any case if `fresh` -/
+def sealed (mounts : List (String × String)) (fresh : Bool := false) : IO (Array String) := do
   let fail {α : Type} (why : String) : IO α := throw <| .userError why
   unless (← (docker #["version"] .null).toBaseIO) matches .ok 0 do fail "docker is not installed or not running"
   let all ← sources "deps.toml"
@@ -190,17 +208,25 @@ def sealed (mounts : List (String × String)) (fresh : Bool := false) : IO (Arra
     unless ps.isEmpty do fail <| "\n".intercalate <| ps.map (s!"{name}: {·}")
     return s
   let commit := (← source "herdtools7").commit
-  let model := (← source "linux").commit
+  discard <| source "linux"
   let memory : String ← load "deps.toml" fun t => do (← t.decode `limits : Table).decode `memory
-  let tag := s!"weak-memory-herd7:{commit.take 12}"
+  let tag := s!"weak-memory-herd7:{commit.take 12}-{(← sha256 (← IO.FS.readFile "docker/Dockerfile")).take 12}"
   unless (← docker #["image", "inspect", tag] .null) == 0 && !fresh do
     unless (← docker #["build", "--build-arg", s!"REV={commit}", "-f", "docker/Dockerfile", "-t", tag,
         "vendor/herdtools7"]) == 0 do fail s!"{tag}: the build failed"
-  let mut args := #["run", "--rm", "--network", "none", "--memory", memory, "--cap-drop", "ALL", "--read-only",
-    "--pids-limit", "256"]
+  -- no swap on top of the cap
+  let mut args := #["run", "--rm", "--network", "none", "--memory", memory, "--memory-swap", memory,
+    "--user", "65534:65534", "--cap-drop", "ALL", "--read-only", "--pids-limit", "256"]
   for (dir, place) in ("vendor/linux/tools/memory-model", "/model") :: mounts do
     args := args ++ #["-v", s!"{← IO.FS.realPath dir}:{place}:ro"]
-  return (args ++ #[tag, "-conf", "linux-kernel.cfg"], model, commit)
+  return args ++ #[tag, "-conf", "linux-kernel.cfg"]
+
+/-- the model and the tool of a verdict, as `deps.toml` pins them -/
+def labels : IO (String × String) := do
+  let all ← sources "deps.toml"
+  let pin (name : String) := ((all.find? (·.name == name)).map (·.commit)).getD "" |>.take 8
+  let version := (← IO.FS.readFile "vendor/herdtools7/VERSION.txt").trimAscii
+  return (s!"lkmm@{pin "linux"}", s!"herd7 {version}@{pin "herdtools7"}")
 
 /-- the folders of each corpus -/
 def corpora : List (String × List String) :=
@@ -215,13 +241,13 @@ def litmus (dirs : List String) : IO (List String) := do
 /-- herd7's verdict on every test of a corpus, all from one container -/
 def corpus (name : String) : IO (List Verdict) := do
   let some dirs := corpora.lookup name | throw <| .userError s!"{name}: no such corpus"
-  let (args, model, commit) ← sealed (dirs.map fun (d : String) => (d, s!"/t/{d}"))
+  let args ← sealed (dirs.map fun (d : String) => (d, s!"/t/{d}"))
   let tests ← litmus dirs
   let o ← IO.Process.output { cmd := "docker", args := args ++ tests.map ("/t/" ++ ·) }
   IO.eprint o.stderr
   unless o.exitCode == 0 do throw <| .userError s!"{name}: herd7's exit code is {o.exitCode}"
-  let version := (← IO.FS.readFile "vendor/herdtools7/VERSION.txt").trimAscii
-  IO.ofExcept <| verdicts s!"lkmm@{model.take 8}" s!"herd7 {version}@{commit.take 8}" tests o.stdout
+  let (model, tool) ← labels
+  IO.ofExcept <| verdicts model tool tests o.stdout
 
 /-- `wm herd <file>`: herd7's own output on one litmus test. `wm herd --corpus <name>`: its verdicts into
 `runs/herd/`; `--expect <file>` after that compares them with the recorded ones -/
@@ -230,10 +256,7 @@ def herd (args : List String) : IO UInt32 := do
   if let "--corpus" :: name :: rest := args then
     let want : Option (List Verdict) ← match rest with
       | [] => pure none
-      | ["--expect", file] =>
-        match Lean.Json.parse (← IO.FS.readFile file) >>= Lean.fromJson? with
-        | .ok vs => pure (some vs)
-        | .error e => fail s!"{file}: {e}"
+      | ["--expect", file] => some <$> recorded file
       | _ => fail "after the corpus herd takes only --expect <file>"
     let got ← corpus name
     IO.FS.createDirAll "runs/herd"
@@ -246,7 +269,7 @@ def herd (args : List String) : IO UInt32 := do
   let [test] := args | fail "herd takes one litmus test"
   unless (← FilePath.pathExists test) && !(← FilePath.isDir test) do fail s!"{test}: no such test"
   let path ← IO.FS.realPath test
-  let (args, _) ← sealed [((path.parent.getD "/").toString, "/t")]
+  let args ← sealed [((path.parent.getD "/").toString, "/t")]
   let code ← docker (args.push s!"/t/{path.fileName.getD ""}")
   unless code == 0 do fail s!"{test}: herd7's exit code is {code}"
   IO.println "herd: pass, 1 test"
@@ -262,16 +285,43 @@ def counts (vs : List Verdict) : Lean.Json :=
   .mkObj <| [("tests", Lean.toJson vs.length), ("flagged", Lean.toJson (vs.countP (!·.flags.isEmpty)))] ++
     ["Always", "Never", "Sometimes"].map fun w => (w, Lean.toJson (vs.countP (·.verdict == w)))
 
-/-- `wm evidence m0`: herd7 on both corpora, into `evidence/m0.json`; `--check` only compares the inputs of
-every record with the tree -/
+/-- the inputs of `evidence/m0.json` -/
+def inputs : IO (List String) := do
+  (["deps.toml", "docker/Dockerfile"] ++ (← litmus ["tests/litmus"]) ++ ["vendor/herdtools7", "vendor/linux"]).mapM input
+
+/-- what is wrong with the verdicts of `evidence/m0.json`, short of running herd7 again: each corpus has
+its tests, each verdict its counts and its pins, the kernel's tests say the same in their `Result:` line,
+and our own are the recorded ones -/
+def wrong (j : Lean.Json) : IO (List String) := do
+  let (model, tool) ← labels
+  let runs : List (String × List Verdict) ← corpora.mapM fun (name, _) =>
+    return (name, ← IO.ofExcept (j.getObjValAs? _ name))
+  let mut bad := []
+  for (name, vs) in runs do
+    unless vs.map (·.test) == (← litmus ((corpora.lookup name).getD [])) do
+      bad := bad ++ [s!"{name}: not the tests of the corpus"]
+    for v in vs do
+      let word := if v.pos == 0 then "Never" else if v.neg == 0 then "Always" else "Sometimes"
+      unless v.verdict == word do bad := bad ++ [s!"{v.test}: {v.verdict}, with counts {v.pos} and {v.neg}"]
+      unless v.model == model && v.tool == tool do bad := bad ++ [s!"{v.test}: another model or tool"]
+      if name == "kernel" then
+        -- a deadlock has no execution
+        let result := "Result: " ++ if v.pos + v.neg == 0 then "DEADLOCK" else word
+        unless ((← IO.FS.readFile v.test).splitOn "\n").contains (" * " ++ result) do
+          bad := bad ++ [s!"{v.test}: no line {result}"]
+  unless j.getObjValD "counts" == .mkObj (runs.map fun (name, vs) => (name, counts vs)) do
+    bad := bad ++ ["counts: not those of the verdicts"]
+  return bad ++ unlike (← recorded "tests/litmus/expected.json") ((runs.lookup "own").getD [])
+
+/-- `wm evidence m0`: herd7 on both corpora, into `evidence/m0.json`; `--check` compares the inputs of
+every record with the tree, every source with its pin, and the verdicts of `m0` with what is known of them -/
 def evidence (args : List String) : IO UInt32 := do
   let fail {α : Type} (why : String) : IO α := throw <| .userError why
   match args with
   | ["m0"] =>
     let names := ["kernel", "own"]
-    let inputs ← (["deps.toml", "docker/Dockerfile"] ++ (← litmus ["tests/litmus"]) ++
-      ["vendor/herdtools7", "vendor/linux"]).mapM input
-    -- an old image may be from another Dockerfile
+    let inputs ← inputs
+    -- not an image that only has the tag
     discard <| sealed [] true
     let runs ← names.mapM fun name => do
       discard <| herd ["--corpus", name]
@@ -288,22 +338,25 @@ def evidence (args : List String) : IO UInt32 := do
     IO.println s!"evidence: pass, {(runs.map fun (_, _, vs) => vs.length).sum} tests, {inputs.length} inputs"
     return 0
   | ["--check"] =>
+    let mut bad := if (← fetch ["--verify"]) == 0 then 0 else 1
+    unless ← FilePath.pathExists "evidence/m0.json" do fail "evidence/m0.json: missing"
     let files := ((← FilePath.readDir "evidence").toList.map (·.path)).filter (·.extension == some "json")
     let mut all := 0
-    let mut bad := 0
     for f in files do
-      let kept : List String ← match Lean.Json.parse (← IO.FS.readFile f) >>= (·.getObjValAs? _ "inputs") with
-        | .ok ls => pure ls
+      let text ← IO.FS.readFile f
+      let (j, kept) ← match (do let j ← Lean.Json.parse text; return (j, ← j.getObjValAs? (List String) "inputs")) with
+        | .ok r => pure r
         | .error e => fail s!"{f}: {e}"
-      let now ← kept.filterMapM fun (l : String) => do
+      let m0 := f.fileName == some "m0.json"
+      let now ← if m0 then inputs else kept.filterMapM fun (l : String) => do
         let path := (l.drop 66).toString
         if ← FilePath.pathExists path then return some (← input path) else return none
-      let ps := differ ("\n".intercalate kept) ("\n".intercalate now)
+      let ps := differ ("\n".intercalate kept) ("\n".intercalate now) ++ (← if m0 then wrong j else pure [])
       for p in ps do IO.eprintln s!"{f}: {p}"
       all := all + kept.length
       bad := bad + ps.length
     IO.println <| "evidence: " ++ if bad == 0 then s!"pass, {all} inputs of {files.length} records"
-      else s!"fail, {bad} of {all} inputs differ"
+      else s!"fail, differences: {bad}"
     return if bad == 0 then 0 else 1
   | _ => fail "evidence takes m0 or --check"
 
@@ -315,6 +368,7 @@ def names : List String :=
 /-- the subcommands that do something so far -/
 def commands : List (String × (List String → IO UInt32)) := [("fetch", fetch), ("herd", herd), ("evidence", evidence)]
 
+/-- runs the subcommand that the first argument names -/
 def main (args : List String) : IO UInt32 := do
   let name := args.headD "wm"
   match commands.lookup name with

@@ -1,8 +1,12 @@
 import Wm.Cli
+import Batteries.Linter
 
 /-! the `wm` command -/
 
 open IO.FS System
+
+-- the linters, over `Wm.Cli` too
+#lint- in Wm
 
 /-- one `sha256sum` line, its digest all `c` -/
 def line (c : Char) (path : String) : String := "".pushn c 64 ++ "  " ++ path ++ "\n"
@@ -45,6 +49,27 @@ def origin (dir : FilePath) : IO Source := do
 #eval do
   same "sources" ((← sources "deps.toml").toList.map Source.name)
     ["linux", "linux-mainline", "herdtools7", "rust", "litmus", "litmus-riscv"]
+
+-- the manifest has mathlib at the pinned tag and commit
+#eval do
+  let pin (k : Lean.Name) : IO String := load "deps.toml" fun t => do (← t.decode `lean : Lake.Toml.Table).decode k
+  let j ← IO.ofExcept (Lean.Json.parse (← readFile "lake-manifest.json"))
+  let ps : List Lean.Json ← IO.ofExcept (j.getObjValAs? _ "packages")
+  let some m := ps.find? fun (p : Lean.Json) => p.getObjValD "name" == "mathlib" | throw <| IO.userError "no mathlib"
+  same "tag" (m.getObjValD "inputRev").compress (Lean.Json.str (← pin `mathlib)).compress
+  same "commit" (m.getObjValD "rev").compress (Lean.Json.str (← pin `commit)).compress
+
+-- no file of a pinned source is copied here, and no model file at all
+#eval do
+  let all ← IO.Process.run { cmd := "git", args := #["ls-files", "-coz", "--exclude-standard"] }
+  let files ← (all.splitOn "\x00").filterM fun (f : String) => return f ≠ "" && (← FilePath.pathExists f)
+  let rows (s : String) := (s.splitOn "\n").filter (· ≠ "")
+  let digest (l : String) := (l.take 64).toString
+  let pinned ← (← sources "deps.toml").toList.flatMapM fun (s : Source) => return rows (← readFile s!"vendor/{s.name}.sha256")
+  let known := Std.HashSet.ofList (pinned.map digest)
+  let sums ← IO.Process.run { cmd := "sha256sum", args := files.toArray }
+  same "copied" ((rows sums).filter fun l => known.contains (digest l) ||
+    [".cat", ".bell", ".def", ".cfg"].any fun e => l.endsWith e) []
 
 -- a source, fetched and then tampered with
 #eval withTempDir fun tmp => do
@@ -177,11 +202,14 @@ esac
   for s in pins do same "fetch" (← obtain (tmp / "vendor") s) []
   let model := tmp / "vendor" / "linux" / "tools" / "memory-model"
   createDirAll model
-  let tag := s!"weak-memory-herd7:{s.commit.take 12}"
+  createDirAll (tmp / "docker")
+  let dockerfile := tmp / "docker" / "Dockerfile"
+  writeFile dockerfile "FROM a\n"
+  let tag := s!"weak-memory-herd7:{s.commit.take 12}-{(← sha256 "FROM a\n").take 12}"
   let find := s!"version\nimage inspect {tag}\n"
   let build := s!"build --build-arg REV={s.commit} -f docker/Dockerfile -t {tag} vendor/herdtools7\n"
-  let sealed := s!"run --rm --network none --memory 3G --cap-drop ALL --read-only --pids-limit 256 \
-    -v {← realPath model}:/model:ro -v {← realPath tmp}:/t:ro {tag} -conf linux-kernel.cfg /t/t.litmus\n"
+  let sealed := s!"run --rm --network none --memory 3G --memory-swap 3G --user 65534:65534 --cap-drop ALL \
+    --read-only --pids-limit 256 -v {← realPath model}:/model:ro -v {← realPath tmp}:/t:ro {tag} -conf linux-kernel.cfg /t/t.litmus\n"
   discard log
   writeFile (tmp / "broken") ""
   same "broken build" (← run) (1, fail, s!"{tag}: the build failed\n")
@@ -192,6 +220,10 @@ esac
   writeFile (tmp / "broken") ""
   same "rejected" (← run) (1, "states\n" ++ fail, "t.litmus: herd7's exit code is 1\n")
   same "rejected, log" (← log) (find ++ sealed)
+  -- another Dockerfile, another image
+  writeFile dockerfile "FROM b\n"
+  same "other Dockerfile" (← run).1 1
+  same "other Dockerfile, log" ((← log).startsWith find) false
 
 /-- herd7's output on a test that always holds -/
 def always : String := r"Test always Allowed
@@ -271,19 +303,26 @@ def row (test verdict : String) (pos neg : Nat) (flags : List String := []) : Ve
 #guard (unlike [row "a" "Never" 0 2] [row "a" "Never" 0 2 ["data-race"]]).length == 1
 #guard unlike [row "a" "Never" 0 2] [row "b" "Never" 0 2] == ["a: not run", "b: not recorded"]
 
--- the recorded verdicts, read and written back the same
+-- the recorded verdicts, read and written back the same; two of them are those of the outputs above
 #eval do
-  let text ← readFile "tests/litmus/expected.json"
-  same "expected" (record (← IO.ofExcept (Lean.Json.parse text >>= Lean.fromJson?))) text
+  let file := "tests/litmus/expected.json"
+  let vs ← recorded file
+  same "expected" (record vs) (← readFile file)
+  let (model, tool) ← labels
+  let tests := ["tests/litmus/userns-plain.litmus", "tests/litmus/userns-relacq.litmus"]
+  same "outputs" (record (vs.filter (tests.contains ·.test)))
+    (record (← IO.ofExcept (verdicts model tool tests (plain ++ relacq))))
+  same "evidence" (← FilePath.pathExists "evidence/m0.json") true
 
 -- herd over a corpus, with a docker that keeps its arguments and prints the file `out`
 #eval withTempDir fun tmp => do
   let write (path text : String) : IO Unit := do
     createDirAll ((tmp / path).parent.getD tmp)
     writeFile (tmp / path) text
-  for f in ["tests/litmus/userns-relacq.litmus", "tests/litmus/userns-plain.litmus", "tests/litmus/notes",
-      "origin/tools/memory-model/litmus-tests/userns-relacq.litmus",
-      "origin/Documentation/litmus-tests/sub/userns-plain.litmus"] do write f ""
+  for f in ["tests/litmus/userns-relacq.litmus", "tests/litmus/userns-plain.litmus", "tests/litmus/notes"] do write f ""
+  write "origin/tools/memory-model/litmus-tests/userns-relacq.litmus" " * Result: Never\n"
+  write "origin/Documentation/litmus-tests/sub/userns-plain.litmus" " * Result: Sometimes\n"
+  write "docker/Dockerfile" "FROM a\n"
   write "origin/VERSION.txt" "1.0\n"
   let s ← origin (tmp / "origin")
   let s := { s with paths := #["/*"], sha256 := ← sha256 (← hashes (tmp / "origin")) }
@@ -322,9 +361,9 @@ cat out
     same s!"{name}, record" (← readFile (tmp / "runs" / "herd" / s!"{name}.json"))
       (record [row a "Sometimes" 1 2 ["data-race"], row b "Never" 0 2 []])
     let mounts ← dirs.mapM fun (d : String) => return s!"-v {← realPath (tmp / d)}:/t/{d}:ro "
-    same s!"{name}, log" (← readFile (tmp / "log")) s!"run --rm --network none --memory 3G --cap-drop ALL \
-      --read-only --pids-limit 256 -v {model}:/model:ro {String.join mounts}weak-memory-herd7:{s.commit.take 12} \
-      -conf linux-kernel.cfg /t/{a} /t/{b}\n"
+    same s!"{name}, log" (← readFile (tmp / "log")) s!"run --rm --network none --memory 3G --memory-swap 3G \
+      --user 65534:65534 --cap-drop ALL --read-only --pids-limit 256 -v {model}:/model:ro \
+      {String.join mounts}weak-memory-herd7:{s.commit.take 12}-{(← sha256 "FROM a\n").take 12} -conf linux-kernel.cfg /t/{a} /t/{b}\n"
     removeFile (tmp / "log")
   -- the same verdicts, then another flag, then no record
   let own ← readFile (tmp / "runs" / "herd" / "own.json")
@@ -347,7 +386,6 @@ cat out
   same "option" (← run ["own", "--check"]) (1, fail, "after the corpus herd takes only --expect <file>\n")
   -- evidence over both corpora, its image built again although there is one
   removeFile (tmp / "broken")
-  write "docker/Dockerfile" "FROM a\n"
   write "out" (plain ++ relacq)
   write "bin/docker" "#!/bin/sh
 echo $1 >> log
@@ -376,28 +414,58 @@ echo $1 >> log
       r#"{"Always":0,"Never":1,"Sometimes":1,"flagged":1,"tests":2}"#
   same "evidence again" (← evidence "m0").1 0
   same "the same record" (← readFile m0) text
-  same "evidence, check" (← evidence "--check") (0, "evidence: pass, 6 inputs of 1 records\n", "")
   -- a run that fails leaves the record
   write "out" plain
   same "evidence, no verdict" (← evidence "m0")
     (1, "evidence: fail\n", "vendor/linux/tools/memory-model/litmus-tests/userns-relacq.litmus: no verdict in its place\n")
   same "the old record" (← readFile m0) text
-
--- a record whose inputs are tampered with: a file and a folder
-#eval withTempDir fun tmp => do
+  -- the record as it is, then each thing that can be wrong with it
   let check := wm tmp ["evidence", "--check"]
+  let pins := "fetch: pass, 2 of 2 sources at their pins\n"
+  let pass (n m : Nat) := (s!"{pins}evidence: pass, {n} inputs of {m} records\n", (0 : UInt32))
+  let want := "tests/litmus/expected.json"
+  write want own
+  same "check" (← check) (pass 6 1)
+  let edited (what a b problem : String) : IO Unit := do
+    same s!"{what}, before" (text.contains a) true
+    writeFile m0 (text.replace a b)
+    let (out, code) ← check
+    same what (code, out.contains s!"\nevidence/m0.json: {problem}") (1, true)
+    writeFile m0 text
+  let theirs := "vendor/linux/Documentation/litmus-tests/sub/userns-plain.litmus"
+  let ours := "tests/litmus/userns-plain.litmus"
+  let line (test verdict : String) (pos : Nat) := (row test verdict pos 2 ["data-race"]).line
+  edited "kernel verdict" (line theirs "Sometimes" 1) (line theirs "Never" 0) s!"{theirs}: no line Result: Never\n"
+  edited "word" (line theirs "Sometimes" 1) (line theirs "Sometimes" 0) s!"{theirs}: Sometimes, with counts 0 and 2\n"
+  edited "counts" "\"flagged\":1" "\"flagged\":0" "counts: not those of the verdicts\n"
+  edited "tool" "herd7 1.0" "herd7 1.1" s!"{theirs}: another model or tool\n"
+  edited "own verdict" (line ours "Sometimes" 1) (line ours "Sometimes" 3) s!"{ours}: "
+  edited "test dropped" s!"  {line theirs "Sometimes" 1},\n" "" "kernel: not the tests of the corpus\n"
+  edited "input dropped" s!"  \"{s.sha256}  vendor/herdtools7\",\n" "" "vendor/herdtools7: added\n"
+  -- the same verdicts in the other file
+  for bad in [own.replace "data-race" "other", "not json"] do
+    write want bad
+    same "expected" (← check).2 1
+  write want own
+  -- an own test without a verdict
+  write "tests/litmus/extra.litmus" ""
   let (out, code) ← check
-  same "no folder" (out.endsWith "\nevidence: fail\n", code) (true, 1)
-  createDirAll (tmp / "evidence")
+  same "extra test" (code, out.contains "tests/litmus/extra.litmus: added\n") (1, true)
+  removeFile (tmp / "tests" / "litmus" / "extra.litmus")
+  -- a source that is not at its pin
+  write "vendor/herdtools7/out/c" "d\n"
+  let (out, code) ← check
+  same "source" (code, out.startsWith "herdtools7: ./out/c: changed\n") (1, true)
+  write "vendor/herdtools7/out/c" "c\n"
+  -- another record, of a file and a folder
   createDirAll (tmp / "s")
   writeFile (tmp / "a b") "a\n"
   writeFile (tmp / "s" / "c") "c\n"
-  let record := tmp / "evidence" / "r.json"
+  let other := tmp / "evidence" / "r.json"
   let inputs := [s!"{← sha256 "a\n"}  a b", s!"{← sha256 (← hashes (tmp / "s"))}  s"]
-  writeFile record (Lean.Json.mkObj [("inputs", Lean.toJson inputs)]).compress
-  let pass := ("evidence: pass, 2 inputs of 1 records\n", (0 : UInt32))
-  let fail (what : String) := (s!"evidence/r.json: {what}\nevidence: fail, 1 of 2 inputs differ\n", (1 : UInt32))
-  same "untouched" (← check) pass
+  writeFile other (Lean.Json.mkObj [("inputs", Lean.toJson inputs)]).compress
+  let fail (what : String) := (s!"{pins}evidence/r.json: {what}\nevidence: fail, differences: 1\n", (1 : UInt32))
+  same "untouched" (← check) (pass 8 2)
   writeFile (tmp / "a b") "b\n"
   same "file changed" (← check) (fail "a b: changed")
   removeFile (tmp / "a b")
@@ -409,10 +477,12 @@ echo $1 >> log
   same "folder missing" (← check) (fail "s: missing")
   createDirAll (tmp / "s")
   writeFile (tmp / "s" / "c") "c\n"
-  same "put back" (← check) pass
-  -- a record without inputs, and wrong arguments
-  writeFile record "{}"
+  same "put back" (← check) (pass 8 2)
+  -- a record without inputs, no record of the two corpora, and wrong arguments
+  writeFile other "{}"
   let (out, code) ← check
-  same "no inputs" (out.startsWith "evidence/r.json: ", out.endsWith "\nevidence: fail\n", code) (true, true, 1)
+  same "no inputs" (out.contains "\nevidence/r.json: ", out.endsWith "\nevidence: fail\n", code) (true, true, 1)
+  removeFile m0
+  same "no record" (← check) (pins ++ "evidence/m0.json: missing\nevidence: fail\n", 1)
   for args in [[], ["m"], ["m0", "--check"]] do
     same "arguments" (← wm tmp ("evidence" :: args)) ("evidence takes m0 or --check\nevidence: fail\n", 1)
