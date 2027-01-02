@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: ${{ matrix.gate }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read # to check out the code
+    strategy:
+      fail-fast: false
+      matrix:
+        gate: [build, lint, axioms, tests, agree, mutation, docs, evidence, audit, workflows, policy]
+    steps:
+      - name: check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: uv
+        if: contains(fromJSON('["workflows", "policy"]'), matrix.gate)
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: lean and the mathlib cache
+        if: ${{ !contains(fromJSON('["audit", "workflows", "policy"]'), matrix.gate) }}
+        uses: leanprover/lean-action@841eaf6e2f0625d0822542fb7d8c2ebde453927c # v1.8.0
+        with:
+          auto-config: false
+          use-mathlib-cache: true
+          use-github-cache: false
+      - name: pinned sources
+        if: contains(fromJSON('["tests", "agree", "mutation", "docs", "evidence"]'), matrix.gate)
+        run: lake exe wm fetch
+      - name: gate
+        run: bash check.sh "$GATE"
+        env:
+          GATE: ${{ matrix.gate }}

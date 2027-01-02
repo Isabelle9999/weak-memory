@@ -1,0 +1,5 @@
+[files]
+extend-exclude = ["tests/litmus/", "docs/agreement/", "Wm/*/Ast.lean", "evidence/", "lake-manifest.json", "deps.toml"]
+
+[default.extend-words]
+thm = "thm"
