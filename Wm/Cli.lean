@@ -179,8 +179,8 @@ def unlike (want got : List Verdict) : List String :=
   got.filterMap fun g => if want.any (·.test == g.test) then none else some s!"{g.test}: not recorded"
 
 /-- docker's arguments for herd7, up to the tests, with each folder of `mounts` at its place, and the
-commits of the model and of herd7; the image is built if missing -/
-def sealed (mounts : List (String × String)) : IO (Array String × String × String) := do
+commits of the model and of herd7; the image is built if missing, and in any case if `fresh` -/
+def sealed (mounts : List (String × String)) (fresh : Bool := false) : IO (Array String × String × String) := do
   let fail {α : Type} (why : String) : IO α := throw <| .userError why
   unless (← (docker #["version"] .null).toBaseIO) matches .ok 0 do fail "docker is not installed or not running"
   let all ← sources "deps.toml"
@@ -193,7 +193,7 @@ def sealed (mounts : List (String × String)) : IO (Array String × String × St
   let model := (← source "linux").commit
   let memory : String ← load "deps.toml" fun t => do (← t.decode `limits : Table).decode `memory
   let tag := s!"weak-memory-herd7:{commit.take 12}"
-  unless (← docker #["image", "inspect", tag] .null) == 0 do
+  unless (← docker #["image", "inspect", tag] .null) == 0 && !fresh do
     unless (← docker #["build", "--build-arg", s!"REV={commit}", "-f", "docker/Dockerfile", "-t", tag,
         "vendor/herdtools7"]) == 0 do fail s!"{tag}: the build failed"
   let mut args := #["run", "--rm", "--network", "none", "--memory", memory, "--cap-drop", "ALL", "--read-only",
@@ -207,12 +207,16 @@ def corpora : List (String × List String) :=
   [("own", ["tests/litmus"]),
    ("kernel", ["vendor/linux/tools/memory-model/litmus-tests", "vendor/linux/Documentation/litmus-tests"])]
 
+/-- the litmus tests under some folders, in order -/
+def litmus (dirs : List String) : IO (List String) := do
+  let files ← dirs.flatMapM fun (d : String) => return (← FilePath.walkDir d).toList.filter (·.extension == some "litmus")
+  return (files.map toString).mergeSort
+
 /-- herd7's verdict on every test of a corpus, all from one container -/
 def corpus (name : String) : IO (List Verdict) := do
   let some dirs := corpora.lookup name | throw <| .userError s!"{name}: no such corpus"
   let (args, model, commit) ← sealed (dirs.map fun (d : String) => (d, s!"/t/{d}"))
-  let files ← dirs.flatMapM fun (d : String) => return (← FilePath.walkDir d).toList.filter (·.extension == some "litmus")
-  let tests := (files.map toString).mergeSort
+  let tests ← litmus dirs
   let o ← IO.Process.output { cmd := "docker", args := args ++ tests.map ("/t/" ++ ·) }
   IO.eprint o.stderr
   unless o.exitCode == 0 do throw <| .userError s!"{name}: herd7's exit code is {o.exitCode}"
@@ -248,13 +252,68 @@ def herd (args : List String) : IO UInt32 := do
   IO.println "herd: pass, 1 test"
   return 0
 
+/-- the `sha256sum` line of an input; a folder has the digest that `deps.toml` gives a source -/
+def input (path : String) : IO String := do
+  let text ← if ← FilePath.isDir path then hashes path else IO.FS.readFile path
+  return s!"{← sha256 text}  {path}"
+
+/-- how many tests have each verdict, and how many a flag -/
+def counts (vs : List Verdict) : Lean.Json :=
+  .mkObj <| [("tests", Lean.toJson vs.length), ("flagged", Lean.toJson (vs.countP (!·.flags.isEmpty)))] ++
+    ["Always", "Never", "Sometimes"].map fun w => (w, Lean.toJson (vs.countP (·.verdict == w)))
+
+/-- `wm evidence m0`: herd7 on both corpora, into `evidence/m0.json`; `--check` only compares the inputs of
+every record with the tree -/
+def evidence (args : List String) : IO UInt32 := do
+  let fail {α : Type} (why : String) : IO α := throw <| .userError why
+  match args with
+  | ["m0"] =>
+    let names := ["kernel", "own"]
+    let inputs ← (["deps.toml", "docker/Dockerfile"] ++ (← litmus ["tests/litmus"]) ++
+      ["vendor/herdtools7", "vendor/linux"]).mapM input
+    -- an old image may be from another Dockerfile
+    discard <| sealed [] true
+    let runs ← names.mapM fun name => do
+      discard <| herd ["--corpus", name]
+      let text ← IO.FS.readFile s!"runs/herd/{name}.json"
+      let vs : List Verdict ← IO.ofExcept (Lean.Json.parse text >>= Lean.fromJson?)
+      return (name, text.trimAscii, vs)
+    let list (xs : List String) := "[\n  " ++ ",\n  ".intercalate (xs.map fun x => (Lean.toJson x).compress) ++ "\n]"
+    let fields := [("commands", list (names.map ("lake exe wm herd --corpus " ++ ·))), ("inputs", list inputs),
+      ("counts", (Lean.Json.mkObj (runs.map fun (name, _, vs) => (name, counts vs))).compress)] ++
+      runs.map fun (name, text, _) => (name, text.toString)
+    IO.FS.createDirAll "evidence"
+    IO.FS.writeFile "evidence/m0.json" <|
+      "{\n" ++ ",\n".intercalate (fields.map fun (k, v) => s!"\"{k}\": {v}") ++ "\n}\n"
+    IO.println s!"evidence: pass, {(runs.map fun (_, _, vs) => vs.length).sum} tests, {inputs.length} inputs"
+    return 0
+  | ["--check"] =>
+    let files := ((← FilePath.readDir "evidence").toList.map (·.path)).filter (·.extension == some "json")
+    let mut all := 0
+    let mut bad := 0
+    for f in files do
+      let kept : List String ← match Lean.Json.parse (← IO.FS.readFile f) >>= (·.getObjValAs? _ "inputs") with
+        | .ok ls => pure ls
+        | .error e => fail s!"{f}: {e}"
+      let now ← kept.filterMapM fun (l : String) => do
+        let path := (l.drop 66).toString
+        if ← FilePath.pathExists path then return some (← input path) else return none
+      let ps := differ ("\n".intercalate kept) ("\n".intercalate now)
+      for p in ps do IO.eprintln s!"{f}: {p}"
+      all := all + kept.length
+      bad := bad + ps.length
+    IO.println <| "evidence: " ++ if bad == 0 then s!"pass, {all} inputs of {files.length} records"
+      else s!"fail, {bad} of {all} inputs differ"
+    return if bad == 0 then 0 else 1
+  | _ => fail "evidence takes m0 or --check"
+
 /-- the subcommands of `lake exe wm` -/
 def names : List String :=
   ["fetch", "herd", "verdict", "agree", "cat", "gen", "prog", "lines", "map", "kbuild", "bench",
    "mutate", "evidence", "docs"]
 
 /-- the subcommands that do something so far -/
-def commands : List (String × (List String → IO UInt32)) := [("fetch", fetch), ("herd", herd)]
+def commands : List (String × (List String → IO UInt32)) := [("fetch", fetch), ("herd", herd), ("evidence", evidence)]
 
 def main (args : List String) : IO UInt32 := do
   let name := args.headD "wm"

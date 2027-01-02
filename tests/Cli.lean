@@ -345,3 +345,74 @@ cat out
   same "rejected" (← run ["own"]) (1, fail, "bad\nown: herd7's exit code is 2\n")
   same "no corpus" (← run ["all"]) (1, fail, "all: no such corpus\n")
   same "option" (← run ["own", "--check"]) (1, fail, "after the corpus herd takes only --expect <file>\n")
+  -- evidence over both corpora, its image built again although there is one
+  removeFile (tmp / "broken")
+  write "docker/Dockerfile" "FROM a\n"
+  write "out" (plain ++ relacq)
+  write "bin/docker" "#!/bin/sh
+echo $1 >> log
+[ $1 != run ] || cat out
+"
+  let evidence (arg : String) : IO (UInt32 × String × String) := do
+    let o ← IO.Process.output { cmd := (← IO.appPath).toString, cwd := tmp,
+                                env := #[("PATH", s!"{tmp / "bin"}:{(← IO.getEnv "PATH").getD ""}")],
+                                args := #["--run", cli.toString, "evidence", arg] }
+    return (o.exitCode, o.stdout, o.stderr)
+  let m0 := tmp / "evidence" / "m0.json"
+  removeFile (tmp / "log")
+  same "evidence" (← evidence "m0") (0, pass ++ pass ++ "evidence: pass, 4 tests, 6 inputs\n", "")
+  same "evidence, log" (← readFile (tmp / "log")) "version\nimage\nbuild\nversion\nimage\nrun\nversion\nimage\nrun\n"
+  let text ← readFile m0
+  let j ← IO.ofExcept (Lean.Json.parse text)
+  let strings (k : String) : IO (List String) := IO.ofExcept (j.getObjValAs? _ k)
+  same "commands" (← strings "commands") ["lake exe wm herd --corpus kernel", "lake exe wm herd --corpus own"]
+  same "inputs" (← strings "inputs") [s!"{← sha256 (← readFile (tmp / "deps.toml"))}  deps.toml",
+    s!"{← sha256 "FROM a\n"}  docker/Dockerfile", s!"{← sha256 ""}  tests/litmus/userns-plain.litmus",
+    s!"{← sha256 ""}  tests/litmus/userns-relacq.litmus", s!"{s.sha256}  vendor/herdtools7", s!"{s.sha256}  vendor/linux"]
+  for name in ["kernel", "own"] do
+    let vs : List Verdict ← IO.ofExcept (j.getObjValAs? _ name)
+    same s!"{name}, verdicts" (record vs) (← readFile (tmp / "runs" / "herd" / s!"{name}.json"))
+    same s!"{name}, counts" ((j.getObjValD "counts").getObjValD name).compress
+      r#"{"Always":0,"Never":1,"Sometimes":1,"flagged":1,"tests":2}"#
+  same "evidence again" (← evidence "m0").1 0
+  same "the same record" (← readFile m0) text
+  same "evidence, check" (← evidence "--check") (0, "evidence: pass, 6 inputs of 1 records\n", "")
+  -- a run that fails leaves the record
+  write "out" plain
+  same "evidence, no verdict" (← evidence "m0")
+    (1, "evidence: fail\n", "vendor/linux/tools/memory-model/litmus-tests/userns-relacq.litmus: no verdict in its place\n")
+  same "the old record" (← readFile m0) text
+
+-- a record whose inputs are tampered with: a file and a folder
+#eval withTempDir fun tmp => do
+  let check := wm tmp ["evidence", "--check"]
+  let (out, code) ← check
+  same "no folder" (out.endsWith "\nevidence: fail\n", code) (true, 1)
+  createDirAll (tmp / "evidence")
+  createDirAll (tmp / "s")
+  writeFile (tmp / "a b") "a\n"
+  writeFile (tmp / "s" / "c") "c\n"
+  let record := tmp / "evidence" / "r.json"
+  let inputs := [s!"{← sha256 "a\n"}  a b", s!"{← sha256 (← hashes (tmp / "s"))}  s"]
+  writeFile record (Lean.Json.mkObj [("inputs", Lean.toJson inputs)]).compress
+  let pass := ("evidence: pass, 2 inputs of 1 records\n", (0 : UInt32))
+  let fail (what : String) := (s!"evidence/r.json: {what}\nevidence: fail, 1 of 2 inputs differ\n", (1 : UInt32))
+  same "untouched" (← check) pass
+  writeFile (tmp / "a b") "b\n"
+  same "file changed" (← check) (fail "a b: changed")
+  removeFile (tmp / "a b")
+  same "file missing" (← check) (fail "a b: missing")
+  writeFile (tmp / "a b") "a\n"
+  writeFile (tmp / "s" / "c") "d\n"
+  same "folder changed" (← check) (fail "s: changed")
+  removeDirAll (tmp / "s")
+  same "folder missing" (← check) (fail "s: missing")
+  createDirAll (tmp / "s")
+  writeFile (tmp / "s" / "c") "c\n"
+  same "put back" (← check) pass
+  -- a record without inputs, and wrong arguments
+  writeFile record "{}"
+  let (out, code) ← check
+  same "no inputs" (out.startsWith "evidence/r.json: ", out.endsWith "\nevidence: fail\n", code) (true, true, 1)
+  for args in [[], ["m"], ["m0", "--check"]] do
+    same "arguments" (← wm tmp ("evidence" :: args)) ("evidence takes m0 or --check\nevidence: fail\n", 1)
