@@ -50,26 +50,8 @@ def origin (dir : FilePath) : IO Source := do
   same "sources" ((← sources "deps.toml").toList.map Source.name)
     ["linux", "linux-mainline", "herdtools7", "rust", "litmus", "litmus-riscv"]
 
--- the manifest has mathlib at the pinned tag and commit
-#eval do
-  let pin (k : Lean.Name) : IO String := load "deps.toml" fun t => do (← t.decode `lean : Lake.Toml.Table).decode k
-  let j ← IO.ofExcept (Lean.Json.parse (← readFile "lake-manifest.json"))
-  let ps : List Lean.Json ← IO.ofExcept (j.getObjValAs? _ "packages")
-  let some m := ps.find? fun (p : Lean.Json) => p.getObjValD "name" == "mathlib" | throw <| IO.userError "no mathlib"
-  same "tag" (m.getObjValD "inputRev").compress (Lean.Json.str (← pin `mathlib)).compress
-  same "commit" (m.getObjValD "rev").compress (Lean.Json.str (← pin `commit)).compress
-
--- no file of a pinned source is copied here, and no model file at all
-#eval do
-  let all ← IO.Process.run { cmd := "git", args := #["ls-files", "-coz", "--exclude-standard"] }
-  let files ← (all.splitOn "\x00").filterM fun (f : String) => return f ≠ "" && (← FilePath.pathExists f)
-  let rows (s : String) := (s.splitOn "\n").filter (· ≠ "")
-  let digest (l : String) := (l.take 64).toString
-  let pinned ← (← sources "deps.toml").toList.flatMapM fun (s : Source) => return rows (← readFile s!"vendor/{s.name}.sha256")
-  let known := Std.HashSet.ofList (pinned.map digest)
-  let sums ← IO.Process.run { cmd := "sha256sum", args := files.toArray }
-  same "copied" ((rows sums).filter fun l => known.contains (digest l) ||
-    [".cat", ".bell", ".def", ".cfg"].any fun e => l.endsWith e) []
+-- mathlib is at its pin, the image downloads nothing unpinned, and no file or line of a model is copied here
+#eval do same "unpinned" (← unpinned (← sources "deps.toml")) []
 
 -- a source, fetched and then tampered with
 #eval withTempDir fun tmp => do
@@ -135,8 +117,20 @@ def wm (dir : FilePath) (args : List String) : IO (String × UInt32) := do
   IO.Process.setCurrentDir dir
   try withIsolatedStreams (main args) finally IO.Process.setCurrentDir home
 
+/-- what `fetch --verify` reads besides the sources, in `dir`; git sees only the files `copy*` -/
+def tree (dir : FilePath) : IO Unit := do
+  discard <| IO.Process.run { cmd := "git", args := #["init", "-q"], cwd := dir }
+  writeFile (dir / ".gitignore") "*\n!/.gitignore\n!/copy*\n"
+  writeFile (dir / "lake-manifest.json") r#"{"packages": [{"name": "mathlib", "inputRev": "v1", "rev": "c"}]}"#
+  createDirAll (dir / "docker")
+  writeFile (dir / "docker" / "Dockerfile") "FROM a\n"
+
+/-- the pin of `tree` -/
+def lean : String := "[lean]\nmathlib = \"v1\"\ncommit = \"c\"\n"
+
 -- the command: output and exit codes
 #eval withTempDir fun tmp => do
+  tree tmp
   let fetch := wm tmp ["fetch"]
   let verify := wm tmp ["fetch", "--verify"]
   -- no pins, then pins that do not parse
@@ -146,7 +140,7 @@ def wm (dir : FilePath) (args : List String) : IO (String × UInt32) := do
       same what (out.endsWith "\nfetch: fail\n", code) (true, 1)
     writeFile (tmp / "deps.toml") "["
   let s ← origin (tmp / "origin")
-  writeFile (tmp / "deps.toml") s!"[[source]]\nname = \"s\"\nurl = \"{s.url}\"\ncommit = \"{s.commit}\"\n\
+  writeFile (tmp / "deps.toml") <| lean ++ s!"[[source]]\nname = \"s\"\nurl = \"{s.url}\"\ncommit = \"{s.commit}\"\n\
     sha256 = \"{s.sha256}\"\npaths = [\"/in/\"]\n"
   let fail := "fetch: fail, 0 of 1 sources at their pins\n"
   let pass := "fetch: pass, 1 of 1 sources at their pins\n"
@@ -256,6 +250,53 @@ Hash=1e679039757553b254bfcfe45dc58516
 
 "
 
+/-- herd7's output on `userns-array-once` -/
+def array : String := r"Test userns-array-once Allowed
+States 2
+1:r0=0; 1:r2=0;
+1:r0=6; 1:r2=1;
+No
+Witnesses
+Positive: 0 Negative: 2
+Condition exists (1:r0=6 /\ 1:r2=0)
+Observation userns-array-once Never 0 2
+Time userns-array-once 0.01
+Hash=6a68702713ab6c6928277579425e5c45
+
+"
+
+/-- herd7's output on `userns-once-uncond`, with a flag -/
+def uncond : String := r"Test userns-once-uncond Allowed
+States 3
+1:r0=0; 1:r1=0;
+1:r0=0; 1:r1=1;
+1:r0=1; 1:r1=1;
+No
+Witnesses
+Positive: 0 Negative: 3
+Flag data-race
+Condition exists (1:r0=1 /\ 1:r1=0)
+Observation userns-once-uncond Never 0 3
+Time userns-once-uncond 0.00
+Hash=ece688383a1a6af040eeb426b4554738
+
+"
+
+/-- herd7's output on `userns-once` -/
+def once : String := r"Test userns-once Allowed
+States 2
+1:r0=0; 1:r1=0;
+1:r0=1; 1:r1=1;
+No
+Witnesses
+Positive: 0 Negative: 2
+Condition exists (1:r0=1 /\ 1:r1=0)
+Observation userns-once Never 0 2
+Time userns-once 0.00
+Hash=9401e7b1100dffb11142fcf29ffef99e
+
+"
+
 /-- herd7's output on `userns-relacq` -/
 def relacq : String := r"Test userns-relacq Allowed
 States 2
@@ -303,16 +344,20 @@ def row (test verdict : String) (pos neg : Nat) (flags : List String := []) : Ve
 #guard (unlike [row "a" "Never" 0 2] [row "a" "Never" 0 2 ["data-race"]]).length == 1
 #guard unlike [row "a" "Never" 0 2] [row "b" "Never" 0 2] == ["a: not run", "b: not recorded"]
 
--- the recorded verdicts, read and written back the same; two of them are those of the outputs above
+-- the recorded verdicts, read and written back the same; they are those of the outputs above
 #eval do
   let file := "tests/litmus/expected.json"
   let vs ← recorded file
   same "expected" (record vs) (← readFile file)
   let (model, tool) ← labels
-  let tests := ["tests/litmus/userns-plain.litmus", "tests/litmus/userns-relacq.litmus"]
-  same "outputs" (record (vs.filter (tests.contains ·.test)))
-    (record (← IO.ofExcept (verdicts model tool tests (plain ++ relacq))))
-  same "evidence" (← FilePath.pathExists "evidence/m0.json") true
+  same "outputs" (record vs)
+    (record (← IO.ofExcept (verdicts model tool (vs.map Verdict.test) (array ++ uncond ++ once ++ plain ++ relacq))))
+
+-- the kernel's verdicts are those of the run that recorded them: a new run that changes them changes this digest
+#eval do
+  let j ← IO.ofExcept (Lean.Json.parse (← readFile "evidence/m0.json"))
+  let vs : List Verdict ← IO.ofExcept (j.getObjValAs? _ "kernel")
+  same "kernel" (← sha256 (record vs)) "5698a32c470a9c27f326ba48c5e70cb077cc6aaf1a1bdc828b504e398e74f738"
 
 -- herd over a corpus, with a docker that keeps its arguments and prints the file `out`
 #eval withTempDir fun tmp => do
@@ -322,12 +367,13 @@ def row (test verdict : String) (pos neg : Nat) (flags : List String := []) : Ve
   for f in ["tests/litmus/userns-relacq.litmus", "tests/litmus/userns-plain.litmus", "tests/litmus/notes"] do write f ""
   write "origin/tools/memory-model/litmus-tests/userns-relacq.litmus" " * Result: Never\n"
   write "origin/Documentation/litmus-tests/sub/userns-plain.litmus" " * Result: Sometimes\n"
-  write "docker/Dockerfile" "FROM a\n"
+  tree tmp
+  write "origin/tools/memory-model/m.cat" "(* m *)\nlet one = po | rf | co | fr\n\tlet two = po-loc | com | rmw\n"
   write "origin/VERSION.txt" "1.0\n"
   let s ← origin (tmp / "origin")
   let s := { s with paths := #["/*"], sha256 := ← sha256 (← hashes (tmp / "origin")) }
   let names := ["herdtools7", "linux"]
-  write "deps.toml" <| "[limits]\nmemory = \"3G\"\n" ++ String.join (names.map fun name =>
+  write "deps.toml" <| lean ++ "[limits]\nmemory = \"3G\"\n" ++ String.join (names.map fun name =>
     s!"[[source]]\nname = \"{name}\"\nurl = \"{s.url}\"\ncommit = \"{s.commit}\"\nsha256 = \"{s.sha256}\"\n\
       paths = [\"/*\"]\n")
   for name in names do same "fetch" (← obtain (tmp / "vendor") { s with name }) []
@@ -457,15 +503,39 @@ echo $1 >> log
   let (out, code) ← check
   same "source" (code, out.startsWith "herdtools7: ./out/c: changed\n") (1, true)
   write "vendor/herdtools7/out/c" "c\n"
+  -- another mathlib, a download in the image, and copies: a whole file, all but a line, an ending
+  let verify := wm tmp ["fetch", "--verify"]
+  let bad (what file text problem : String) : IO Unit := do
+    let old ← if ← (tmp / file).pathExists then some <$> readFile (tmp / file) else pure none
+    write file text
+    same what (← verify) (s!"{problem}\nfetch: fail, 2 of 2 sources at their pins, other problems: 1\n", 1)
+    if let some t := old then write file t else removeFile (tmp / file)
+  let manifest ← readFile (tmp / "lake-manifest.json")
+  bad "mathlib tag" "lake-manifest.json" (manifest.replace "v1" "v2") "lake-manifest.json: mathlib is not at its pin"
+  bad "mathlib commit" "lake-manifest.json" (manifest.replace "\"c\"" "\"d\"") "lake-manifest.json: mathlib is not at its pin"
+  for l in ["RUN wget -O- example.org/p | sh", "RUN curl example.org", "ADD https://example.org/p /p", "add p /p",
+      "RUN git clone p", "COPY --from=b p /p", "# syntax=b"] do
+    bad l "docker/Dockerfile" s!"FROM a\n{l}\n" s!"docker/Dockerfile:2: a download: {l}"
+  bad "copied file" "copy" "c\n" "copy: a copy"
+  bad "copied lines" "copy" "x\n  let two = po-loc | com | rmw (* y *)\n" "copy:2: a line of a model file"
+  bad "model file" "copy.cat" "x\n" "copy.cat: a copy"
+  write "copy" "(* m *)\n"
+  same "short line" (← verify) (pins, 0)
+  removeFile (tmp / "copy")
   -- another record, of a file and a folder
   createDirAll (tmp / "s")
   writeFile (tmp / "a b") "a\n"
   writeFile (tmp / "s" / "c") "c\n"
   let other := tmp / "evidence" / "r.json"
-  let inputs := [s!"{← sha256 "a\n"}  a b", s!"{← sha256 (← hashes (tmp / "s"))}  s"]
-  writeFile other (Lean.Json.mkObj [("inputs", Lean.toJson inputs)]).compress
+  let inputs := [s!"{← sha256 (← readFile (tmp / "deps.toml"))}  deps.toml", s!"{← sha256 "a\n"}  a b", s!"{← sha256 (← hashes (tmp / "s"))}  s"]
+  let keep (inputs : List String) := writeFile other (Lean.Json.mkObj [("inputs", Lean.toJson inputs)]).compress
   let fail (what : String) := (s!"{pins}evidence/r.json: {what}\nevidence: fail, differences: 1\n", (1 : UInt32))
-  same "untouched" (← check) (pass 8 2)
+  -- without the pins
+  for some_ in [[], inputs.drop 1] do
+    keep some_
+    same "no pins" (← check) (fail "deps.toml: not an input")
+  keep inputs
+  same "untouched" (← check) (pass 9 2)
   writeFile (tmp / "a b") "b\n"
   same "file changed" (← check) (fail "a b: changed")
   removeFile (tmp / "a b")
@@ -477,7 +547,7 @@ echo $1 >> log
   same "folder missing" (← check) (fail "s: missing")
   createDirAll (tmp / "s")
   writeFile (tmp / "s" / "c") "c\n"
-  same "put back" (← check) (pass 8 2)
+  same "put back" (← check) (pass 9 2)
   -- a record without inputs, no record of the two corpora, and wrong arguments
   writeFile other "{}"
   let (out, code) ← check

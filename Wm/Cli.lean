@@ -112,7 +112,41 @@ def obtain (vendor : FilePath) (s : Source) : IO (List String) := do
   checkout vendor s
   problems vendor s
 
-/-- `wm fetch`: every source into `vendor/` at its pin; `--verify` only checks -/
+/-- the files of this repository that are a pinned file or a model file, or hold a line of a model file;
+only lines of 20 characters or more, since a short one can be anybody's -/
+def copies (all : Array Source) : IO (List String) := do
+  let out ← IO.Process.run { cmd := "git", args := #["ls-files", "-coz", "--exclude-standard"] }
+  let files ← (out.splitOn "\x00").filterM fun (f : String) => return f ≠ "" && (← FilePath.pathExists f)
+  let rows (s : String) := (s.splitOn "\n").filter (· ≠ "")
+  let pinned ← all.toList.flatMapM fun s => return rows (← IO.FS.readFile s!"vendor/{s.name}.sha256")
+  let known := Std.HashSet.ofList (pinned.map fun l => (l.take 64).toString)
+  let sums ← IO.Process.run { cmd := "sha256sum", args := files.toArray }
+  let whole := (rows sums).filter fun l => known.contains (l.take 64).toString ||
+    [".cat", ".bell", ".def", ".cfg"].any fun e => l.endsWith e
+  let o ← IO.Process.output { cmd := "bash", env := #[("LC_ALL", "C")], args := #["-c", "grep -anHFf <( \
+    find vendor/ -type f -regex '.*[.]\\(cat\\|bell\\|def\\|cfg\\)' -exec cat {} + | \
+    sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -E '.{20}') -- \"$@\"", "grep"] ++ files }
+  -- 1 is no line
+  unless o.exitCode ≤ 1 do throw <| .userError s!"grep: {o.stderr}"
+  return whole.map (fun l => s!"{l.drop 66}: a copy") ++
+    (rows o.stdout).map fun l => s!"{":".intercalate ((l.splitOn ":").take 2)}: a line of a model file"
+
+/-- what is not at a pin besides the sources: Mathlib in the manifest, a download in `docker/`, a copied file -/
+def unpinned (all : Array Source) : IO (List String) := do
+  let pin (k : Lean.Name) : IO String := load "deps.toml" fun t => do (← t.decode `lean : Table).decode k
+  let j ← IO.ofExcept (Lean.Json.parse (← IO.FS.readFile "lake-manifest.json"))
+  let ps : List Lean.Json ← IO.ofExcept (j.getObjValAs? _ "packages")
+  let pinned := [("name", "mathlib"), ("inputRev", ← pin `mathlib), ("rev", ← pin `commit)]
+  let mathlib := if ps.any fun p => pinned.all fun (k, v) => p.getObjValD k == .str v then []
+    else ["lake-manifest.json: mathlib is not at its pin"]
+  let downloads ← (← FilePath.readDir "docker").toList.flatMapM fun f => do
+    let bad (l : String) := l.trimAsciiStart.startsWith "add" ||
+      ["://", "curl", "wget", "git", "--from", "syntax="].any fun w => l.contains w
+    return ((← IO.FS.lines f.path).toList.zipIdx.filter fun (l, _) => bad l.toLower).map fun (l, i) =>
+      s!"{f.path}:{i + 1}: a download: {l}"
+  return mathlib ++ downloads ++ (← copies all)
+
+/-- `wm fetch`: every source into `vendor/` at its pin; `--verify` only checks, and the other pins too -/
 def fetch (args : List String) : IO UInt32 := do
   unless args.isEmpty || args == ["--verify"] do
     IO.eprintln "fetch: fail, the only option is --verify"
@@ -126,8 +160,12 @@ def fetch (args : List String) : IO UInt32 := do
       | .error e => [toString e]
     for p in ps do IO.eprintln s!"{s.name}: {p}"
     unless ps.isEmpty do bad := bad + 1
-  IO.println s!"fetch: {if bad == 0 then "pass" else "fail"}, {all.size - bad} of {all.size} sources at their pins"
-  return if bad == 0 then 0 else 1
+  let rest ← if bad == 0 && !args.isEmpty then unpinned all else pure []
+  for p in rest do IO.eprintln p
+  let ok := bad == 0 && rest.isEmpty
+  IO.println <| s!"fetch: {if ok then "pass" else "fail"}, {all.size - bad} of {all.size} sources at their pins" ++
+    if rest.isEmpty then "" else s!", other problems: {rest.length}"
+  return if ok then 0 else 1
 
 /-- runs docker: its exit code -/
 def docker (args : Array String) (out : IO.Process.Stdio := .inherit) : IO UInt32 := do
@@ -351,7 +389,9 @@ def evidence (args : List String) : IO UInt32 := do
       let now ← if m0 then inputs else kept.filterMapM fun (l : String) => do
         let path := (l.drop 66).toString
         if ← FilePath.pathExists path then return some (← input path) else return none
-      let ps := differ ("\n".intercalate kept) ("\n".intercalate now) ++ (← if m0 then wrong j else pure [])
+      -- without the pins as an input, a new pin would not make it stale
+      let pins := if kept.any (·.drop 66 == "deps.toml") then [] else ["deps.toml: not an input"]
+      let ps := pins ++ differ ("\n".intercalate kept) ("\n".intercalate now) ++ (← if m0 then wrong j else pure [])
       for p in ps do IO.eprintln s!"{f}: {p}"
       all := all + kept.length
       bad := bad + ps.length

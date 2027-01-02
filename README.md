@@ -27,9 +27,10 @@ to prove, from those models, that real code rules out the bad ones.
 
 ## The main theorem, to be proved
 
-**If data is written with ordinary accesses and then published by a marked store,
-every reader that sees the store can treat the data as fixed.** There is no data
-race, and the reader sees exactly what was published.
+**If data is written with ordinary accesses and then published by a write barrier and a
+marked store, every reader that sees the store with a marked load can treat the data as
+fixed after a read barrier.** A release store and an acquire load do the same without
+separate barriers. There is no data race, and the reader sees exactly what was published.
 
 It is meant to hold for any amount of data and any number of readers, and also when the
 data grows and is published again. Code that reads published data could then be verified
